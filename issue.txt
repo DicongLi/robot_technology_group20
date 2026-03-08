@@ -1,0 +1,7 @@
+1.The turtles tend to clump together into a tight group, making it difficult to distinguish the master turtle (turtle1) from the rest.
+
+2.The turning radius is too wide (or the steering arc is too large), making the turtles prone to colliding with the simulation boundaries.
+
+3.The movement speed of the turtles lacks fluidity, resulting in jerky or stuttering motion.
+
+4.During the initial formation phase, the chain-like queue structure is not clearly defined.

@@ -6,12 +6,12 @@ import random
 
 # ── Spawn Area Configuration ──────────────────────────────────────────────
 # Turtlesim canvas is fixed at 11.088 x 11.088 units.
-# Keeping a small margin (0.5) from each wall prevents turtles from
-# spawning inside or clipping through the boundary.
-SPAWN_X_MIN = 0.5
-SPAWN_X_MAX = 10.5
-SPAWN_Y_MIN = 0.5
-SPAWN_Y_MAX = 10.5
+# A margin of 1.5 units on each side keeps turtles well away from the walls,
+# reducing how often the master turtle's pursuit path approaches the boundary.
+SPAWN_X_MIN = 2.5
+SPAWN_X_MAX = 8.5
+SPAWN_Y_MIN = 2.5
+SPAWN_Y_MAX = 8.5
 # ─────────────────────────────────────────────────────────────────────────
 
 

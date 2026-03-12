@@ -1,13 +1,20 @@
+import math
+from collections import deque
+
 import rclpy
 from rclpy.node import Node
 from turtlesim.msg import Pose
 from geometry_msgs.msg import Twist
 from turtlesim.srv import SetPen
-import math
-from collections import deque
+
+# ── Master turtle trail styling ───────────────────────────────────────────
+MASTER_PEN_R     = 255
+MASTER_PEN_G     = 220
+MASTER_PEN_B     = 0
+MASTER_PEN_WIDTH = 4
 
 # ── Tunable Parameters ────────────────────────────────────────────────────
-FOLLOW_DIST        = 1.5
+FOLLOW_DIST        = 2.0
 CATCH_DIST         = 0.5
 
 # Master turtle: two-phase approach
@@ -16,6 +23,10 @@ CATCH_DIST         = 0.5
 MASTER_ANGULAR_K   = 0.8    # Low gain = wide arc turns, no circling
 MASTER_LINEAR_K    = 1.8
 MASTER_MAX_LINEAR  = 2.5
+# Dynamic speed: max linear velocity is reduced as the chain grows.
+# Each captured turtle reduces the cap by this amount, down to MASTER_MIN_LINEAR.
+MASTER_SPEED_PER_FOLLOWER = 0.18   # speed reduction per follower in chain
+MASTER_MIN_LINEAR         = 0.9    # floor: master never goes slower than this
 
 FOLLOWER_ANGULAR_K = 4.0
 FOLLOWER_LINEAR_K  = 3.0
@@ -30,21 +41,26 @@ TRAIL_RECORD_STEP  = 0.1
 # Runs at all times -- interleaved with chasing so the canvas is always used.
 # x range 1.0 → 10.5,  y range 1.0 → 10.5
 PATROL_WAYPOINTS = [
-    (1.0,  1.0),
-    (10.5, 1.0),
-    (10.5, 3.2),
-    (1.0,  3.2),
-    (1.0,  5.5),
-    (10.5, 5.5),
-    (10.5, 7.8),
-    (1.0,  7.8),
-    (1.0,  10.5),
-    (10.5, 10.5),
+    (2.0,  2.0),
+    (9.0,  2.0),
+    (9.0,  4.2),
+    (2.0,  4.2),
+    (2.0,  5.5),
+    (9.0,  5.5),
+    (9.0,  6.8),
+    (2.0,  6.8),
+    (2.0,  9.0),
+    (9.0,  9.0),
 ]
 PATROL_ARRIVE_DIST  = 0.6
 
 STATE_JOINING   = 'JOINING'
 STATE_FOLLOWING = 'FOLLOWING'
+
+BOUNDARY_MIN  = 1.8
+BOUNDARY_MAX  = 9.2
+BOUNDARY_ZONE = 1.5
+BOUNDARY_K    = 4.0
 # ─────────────────────────────────────────────────────────────────────────
 
 
@@ -75,6 +91,9 @@ class TurtleController(Node):
         self.create_subscription(Pose, '/turtle1/pose', self.master_pose_callback, 10)
         self.create_timer(0.1, self.control_loop)
         self.create_timer(1.0, self.scan_for_new_turtles)
+
+        # Style the master turtle's trail on startup (retried until service ready)
+        self._master_pen_set = False
 
         self.get_logger().info(
             "TurtleController initialized. "
@@ -135,6 +154,27 @@ class TurtleController(Node):
                 still_pending.append(name)
         self._pending_pen_off = still_pending
 
+    def _try_set_master_pen(self):
+        """
+        Sets turtle1's pen to a thick, bright golden-yellow line.
+        Called once from control_loop until the service responds successfully.
+        """
+        if not hasattr(self, '_master_pen_client'):
+            self._master_pen_client = self.create_client(SetPen, '/turtle1/set_pen')
+        if self._master_pen_client.service_is_ready():
+            req = SetPen.Request()
+            req.r     = MASTER_PEN_R
+            req.g     = MASTER_PEN_G
+            req.b     = MASTER_PEN_B
+            req.width = MASTER_PEN_WIDTH
+            req.off   = 0
+            self._master_pen_client.call_async(req)
+            self._master_pen_set = True
+            self.get_logger().info(
+                f"Master turtle pen configured: RGB({MASTER_PEN_R}, {MASTER_PEN_G}, "
+                f"{MASTER_PEN_B}), width={MASTER_PEN_WIDTH}."
+            )
+
     def other_turtle_pose_callback(self, msg, name):
         for entry in self.chain:
             if entry['name'] == name:
@@ -161,6 +201,32 @@ class TurtleController(Node):
                 min_d, nearest = d, name
         return nearest, min_d
 
+    def _boundary_correction(self, cmd):
+        x, y, theta = self.master_pose.x, self.master_pose.y, self.master_pose.theta
+        gaps = {
+            'left':   x - BOUNDARY_MIN,
+            'right':  BOUNDARY_MAX - x,
+            'bottom': y - BOUNDARY_MIN,
+            'top':    BOUNDARY_MAX - y,
+        }
+        push_x, push_y = 0.0, 0.0
+        for wall, gap in gaps.items():
+            if gap < BOUNDARY_ZONE:
+                strength = BOUNDARY_K * ((1.0 - gap / BOUNDARY_ZONE) ** 2)
+                if wall == 'left':   push_x += strength
+                if wall == 'right':  push_x -= strength
+                if wall == 'bottom': push_y += strength
+                if wall == 'top':    push_y -= strength
+        if push_x == 0.0 and push_y == 0.0:
+            return cmd
+        desired   = math.atan2(push_y, push_x)
+        err       = self.normalize_angle(desired - theta)
+        magnitude = math.hypot(push_x, push_y) / BOUNDARY_K
+        cmd.angular.z += magnitude * err * 3.5
+        cmd.angular.z  = max(min(cmd.angular.z, 2.5), -2.5)
+        cmd.linear.x  *= max(0.35, 1.0 - magnitude * 0.65)
+        return cmd
+
     def master_cmd(self, tx, ty):
         """
         Direct-approach command for the master turtle.
@@ -186,8 +252,16 @@ class TurtleController(Node):
         # cos² factor gives a smooth speed profile without hard cutoffs
         alignment = math.cos(angle_error) ** 2          # 1.0 when aligned, 0 when 90°
         speed_factor = max(0.25, alignment)
-        cmd.linear.x = min(MASTER_LINEAR_K * dist * speed_factor, MASTER_MAX_LINEAR)
+        # Dynamic speed cap: shrinks as more turtles join the chain.
+        # This keeps the tail from snapping loose when the chain is long.
+        chain_len = max(0, len(self.chain) - 1)   # number of followers (excl. master)
+        dynamic_max = max(
+            MASTER_MIN_LINEAR,
+            MASTER_MAX_LINEAR - chain_len * MASTER_SPEED_PER_FOLLOWER
+        )
+        cmd.linear.x = min(MASTER_LINEAR_K * dist * speed_factor, dynamic_max)
 
+        cmd = self._boundary_correction(cmd)
         return cmd, dist
 
     def follower_cmd(self, current_pose, tx, ty):
@@ -250,6 +324,10 @@ class TurtleController(Node):
     def control_loop(self):
         if self._pending_pen_off:
             self._process_pending_pens()
+
+        # Set master turtle pen styling once on first loop iteration
+        if not self._master_pen_set:
+            self._try_set_master_pen()
 
         # -- 1. Master turtle --
         if self.master_pose:

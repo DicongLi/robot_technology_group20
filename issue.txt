@@ -1,7 +1,14 @@
-1.The turtles tend to clump together into a tight group, making it difficult to distinguish the master turtle (turtle1) from the rest.
+改进：
+1. 根据老师的建议将主乌龟巡逻轨迹以及其他乌龟的随机生成范围往中心靠拢（避免靠近边界）：
+	a. 生成范围 X/Y: 2.5 ~ 8.5
+	b. 巡逻路点边界: 2.5 ~ 8.5
+	c. 软边界 BOUNDARY_MIN/MAX: 2.0 / 9.0
+2.将主乌龟的白色轨迹线加粗且渲染成黄色
+3.拉长被捕捉乌龟与主乌龟的距离（0.5单位）
+4.根据当前链长动态降低主乌龟最大速度
 
-2.The turning radius is too wide (or the steering arc is too large), making the turtles prone to colliding with the simulation boundaries.
+问题：
+目前还是因为作业要求“3秒随机生成一只乌龟”，然后再加上“不要将轨迹与边界相交”，导致24秒左右链队就不清晰了。但是老师期待的视频长度大概是1分钟左右（包括前期指令输出），所以咱们可以把输入指令时间控制在40秒内，老师的意向是“生成6-7只乌龟”，前期链队不严格遵循轨迹线没关系，但是视频结束前要有成熟链队（沿着轨迹线）。
 
-3.The movement speed of the turtles lacks fluidity, resulting in jerky or stuttering motion.
-
-4.During the initial formation phase, the chain-like queue structure is not clearly defined.
+建议：
+到时候咱们多录几版，挑选效果最好的那一版进行展示。

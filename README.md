@@ -140,4 +140,5 @@ The Turtlesim canvas is fixed at **11.088 × 11.088 units** and cannot be resize
 
 ## Author
 
-Rita Li — University of Aberdeen, JC3506 Software Design and Implementation
+Dicong Li — University of Aberdeen,  South China Normal University, JC3506 Software Design and Implementation
+Ruyi Gong — University of Aberdeen, South China Normal University, JC3506 Software Design and Implementation

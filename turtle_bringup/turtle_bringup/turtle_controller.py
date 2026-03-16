@@ -73,15 +73,18 @@ class TurtleController(Node):
         self.subscribed_turtles = set()
 
         self.chain = [{'name': 'turtle1', 'pose': None, 'state': STATE_FOLLOWING}]
+        self._chain_lookup = {'turtle1': self.chain[0]}
         self.cmd_publishers = {
             'turtle1': self.create_publisher(Twist, '/turtle1/cmd_vel', 10)
         }
 
         self.trail = deque(maxlen=TRAIL_MAX_LEN)
         self.last_recorded_pos = None
+        self.total_trail_dist = 0.0
 
         # Patrol state
         self.patrol_index = 0
+        self.current_target = None
 
         # Non-blocking pen queue
         self._pending_pen_off = []
@@ -94,6 +97,7 @@ class TurtleController(Node):
 
         # Style the master turtle's trail on startup (retried until service ready)
         self._master_pen_set = False
+        self._master_pen_client = self.create_client(SetPen, '/turtle1/set_pen')
 
         self.get_logger().info(
             "TurtleController initialized. "
@@ -110,20 +114,34 @@ class TurtleController(Node):
 
     def _record_trail(self, pose):
         if self.last_recorded_pos is None:
-            self.trail.append((pose.x, pose.y, pose.theta))
+            self.trail.append((pose.x, pose.y, pose.theta, 0.0))
             self.last_recorded_pos = (pose.x, pose.y)
             return
         dx = pose.x - self.last_recorded_pos[0]
         dy = pose.y - self.last_recorded_pos[1]
-        if math.hypot(dx, dy) >= TRAIL_RECORD_STEP:
-            self.trail.append((pose.x, pose.y, pose.theta))
+        seg = math.hypot(dx, dy)
+        if seg >= TRAIL_RECORD_STEP:
+            self.total_trail_dist += seg
+            self.trail.append((pose.x, pose.y, pose.theta, self.total_trail_dist))
             self.last_recorded_pos = (pose.x, pose.y)
+            # 检查尾部 follower 是否可能因截断丢失目标
+            if len(self.chain) > 1:
+                max_needed = (len(self.chain) - 1) * FOLLOW_DIST
+                available = self.total_trail_dist - self.trail[0][3]
+                if available < max_needed * 1.2:
+                    self.get_logger().warn(
+                        f"Trail length ({available:.1f}) approaching "
+                        f"minimum needed ({max_needed:.1f}) for "
+                        f"{len(self.chain) - 1} followers."
+                    )
 
     def scan_for_new_turtles(self):
         for topic_name, _ in self.get_topic_names_and_types():
             if topic_name.endswith('/pose') and topic_name.startswith('/turtle'):
                 name = topic_name.split('/')[1]
                 if name == 'turtle1' or name in self.subscribed_turtles:
+                    continue
+                if name in self._chain_lookup:
                     continue
                 self.subscribed_turtles.add(name)
                 self.create_subscription(
@@ -159,8 +177,8 @@ class TurtleController(Node):
         Sets turtle1's pen to a thick, bright golden-yellow line.
         Called once from control_loop until the service responds successfully.
         """
-        if not hasattr(self, '_master_pen_client'):
-            self._master_pen_client = self.create_client(SetPen, '/turtle1/set_pen')
+        # if not hasattr(self, '_master_pen_client'):
+        #     self._master_pen_client = self.create_client(SetPen, '/turtle1/set_pen')
         if self._master_pen_client.service_is_ready():
             req = SetPen.Request()
             req.r     = MASTER_PEN_R
@@ -176,11 +194,11 @@ class TurtleController(Node):
             )
 
     def other_turtle_pose_callback(self, msg, name):
-        for entry in self.chain:
-            if entry['name'] == name:
-                entry['pose'] = msg
-                return
-        self.other_turtles[name] = msg
+        entry = self._chain_lookup.get(name)
+        if entry is not None:
+            entry['pose'] = msg
+        else:
+            self.other_turtles[name] = msg
 
     # ------------------------------------------------------------------ #
     #  Utility
@@ -201,8 +219,10 @@ class TurtleController(Node):
                 min_d, nearest = d, name
         return nearest, min_d
 
-    def _boundary_correction(self, cmd):
-        x, y, theta = self.master_pose.x, self.master_pose.y, self.master_pose.theta
+    def _boundary_correction(self, cmd, pose=None):
+        if pose is None:
+            pose = self.master_pose
+        x, y, theta = pose.x, pose.y, pose.theta
         gaps = {
             'left':   x - BOUNDARY_MIN,
             'right':  BOUNDARY_MAX - x,
@@ -275,29 +295,39 @@ class TurtleController(Node):
         cmd.angular.z = max(min(FOLLOWER_ANGULAR_K * angle_error, 2.5), -2.5)
         speed_factor = max(0.15, 1.0 - abs(angle_error) * 0.9)
         cmd.linear.x = min(FOLLOWER_LINEAR_K * dist * speed_factor, FOLLOWER_MAX_SPEED)
+        cmd = self._boundary_correction(cmd, current_pose)
         return cmd, dist
 
     def get_trail_target(self, follower_index):
         """
-        Returns interpolated (x, y) at arc-distance
+        Binary-search for interpolated (x, y) at arc-distance
         (follower_index * FOLLOW_DIST) behind the trail head.
-        Returns None if the trail is not yet long enough.
         """
         if len(self.trail) < 2:
             return None
-        trail_list = list(self.trail)
-        target_dist = follower_index * FOLLOW_DIST
-        accumulated = 0.0
-        for i in range(len(trail_list) - 1, 0, -1):
-            p1, p0 = trail_list[i], trail_list[i - 1]
-            seg = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-            if accumulated + seg >= target_dist:
-                remaining = target_dist - accumulated
-                ratio = remaining / seg if seg > 0 else 0.0
-                return (p1[0] - ratio * (p1[0] - p0[0]),
-                        p1[1] - ratio * (p1[1] - p0[1]))
-            accumulated += seg
-        return None
+
+        target_dist = self.total_trail_dist - follower_index * FOLLOW_DIST
+        if target_dist <= self.trail[0][3]:
+            return (self.trail[0][0], self.trail[0][1])
+
+        lo, hi = 0, len(self.trail) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.trail[mid][3] < target_dist:
+                lo = mid + 1
+            else:
+                hi = mid
+
+        if lo == 0:
+            return (self.trail[0][0], self.trail[0][1])
+
+        p0 = self.trail[lo - 1]
+        p1 = self.trail[lo]
+        d0, d1 = p0[3], p1[3]
+        t = (target_dist - d0) / (d1 - d0) if d1 != d0 else 0.0
+        x = p0[0] + t * (p1[0] - p0[0])
+        y = p0[1] + t * (p1[1] - p0[1])
+        return (x, y)
 
     def patrol_cmd(self):
         """
@@ -331,17 +361,36 @@ class TurtleController(Node):
 
         # -- 1. Master turtle --
         if self.master_pose:
-            target_name, dist = self.get_nearest_turtle()
-            if target_name is not None:
-                pose = self.other_turtles.get(target_name)
-                if pose is not None:
-                    cmd, dist = self.master_cmd(pose.x, pose.y)
-                    self.cmd_publishers['turtle1'].publish(cmd)
-                    if dist < CATCH_DIST:
-                        self.catch_turtle(target_name)
-            else:
-                cmd = self.patrol_cmd()
+            if self.current_target and self.current_target in self.other_turtles:
+                target_pose = self.other_turtles[self.current_target]
+                cmd, dist = self.master_cmd(target_pose.x, target_pose.y)
                 self.cmd_publishers['turtle1'].publish(cmd)
+                if dist < CATCH_DIST:
+                    self.catch_turtle(self.current_target)
+                    self.current_target = None
+                else:
+                    nearest_name, nearest_dist = self.get_nearest_turtle()
+                    if nearest_name and nearest_name != self.current_target \
+                            and nearest_dist < dist * 0.5:
+                        self.current_target = nearest_name
+            else:
+                nearest_name, nearest_dist = self.get_nearest_turtle()
+                if nearest_name is not None:
+                    self.current_target = nearest_name
+                    target_pose = self.other_turtles.get(nearest_name)
+                    if target_pose is not None:
+                        cmd, dist = self.master_cmd(target_pose.x, target_pose.y)
+                        self.cmd_publishers['turtle1'].publish(cmd)
+                        if dist < CATCH_DIST:
+                            self.catch_turtle(nearest_name)
+                            self.current_target = None
+                    else:
+                        cmd = self.patrol_cmd()
+                        self.cmd_publishers['turtle1'].publish(cmd)
+                else:
+                    self.current_target = None
+                    cmd = self.patrol_cmd()
+                    self.cmd_publishers['turtle1'].publish(cmd)
 
         # -- 2. Follower chain --
         for i in range(1, len(self.chain)):
@@ -362,8 +411,8 @@ class TurtleController(Node):
                         f"Turtle '{follower['name']}' joined chain "
                         f"at position {i}. Switching to FOLLOWING state."
                     )
-                    cmd = Twist()
-            else:
+
+            if follower['state'] == STATE_FOLLOWING:
                 if dist < FOLLOWER_STOP_DIST:
                     cmd = Twist()
 
@@ -380,11 +429,13 @@ class TurtleController(Node):
             f"Initiating join sequence (JOINING state)."
         )
         caught_pose = self.other_turtles.pop(name, None)
-        self.chain.append({
+        entry = {
             'name': name,
             'pose': caught_pose,
             'state': STATE_JOINING
-        })
+        }
+        self.chain.append(entry)
+        self._chain_lookup[name] = entry
         if name not in self.cmd_publishers:
             self.cmd_publishers[name] = self.create_publisher(
                 Twist, f'/{name}/cmd_vel', 10

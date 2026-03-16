@@ -26,6 +26,7 @@ class TurtleSpawner(Node):
                 "Waiting for turtlesim spawn service to become available..."
             )
 
+        self.turtle_count = 2
         self.timer = self.create_timer(3.0, self.spawn_new_turtle)
         self.get_logger().info(
             f"TurtleSpawner initialized. "
@@ -39,7 +40,7 @@ class TurtleSpawner(Node):
         request.x     = random.uniform(SPAWN_X_MIN, SPAWN_X_MAX)
         request.y     = random.uniform(SPAWN_Y_MIN, SPAWN_Y_MAX)
         request.theta = random.uniform(0.0, 6.28)
-        request.name  = f"turtle_{random.randint(100, 9999)}"
+        request.name  = f"turtle{self.turtle_count}"
 
         self.get_logger().info(
             f"Sending spawn request -- name: '{request.name}', "
@@ -54,6 +55,7 @@ class TurtleSpawner(Node):
         try:
             response = future.result()
             if response and response.name:
+                self.turtle_count += 1
                 self.get_logger().info(
                     f"Spawn confirmed. Turtle '{response.name}' "
                     f"successfully registered by turtlesim."
